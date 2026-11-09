@@ -85,10 +85,11 @@ def main():
     p.add_argument("--cases", type=Path, help="Manual annotations or complete Qwen JSON")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--run", type=Path, default=SOURCE_RUN)
+    p.add_argument("--resume", action="store_true",help="Continue an interrupted run in --out; settings and cases must match exactly")
     p.add_argument("--varedit-repo", type=Path, default=ROOT / "external/VAREdit")
     a = p.parse_args()
     source_run, out, repo = a.run.resolve(), a.out.resolve(), a.varedit_repo.resolve()
-    if out.exists() and any(out.iterdir()):
+    if out.exists() and any(out.iterdir()) and not a.resume:
         raise ValueError(f"Choose a fresh output directory; no resume implemented: {out}")
     originals = {}
     for image in sorted(source_run.glob("*/samples/*.png")):
@@ -133,18 +134,42 @@ def main():
                     weights_snapshot=weights.name if weights else None, code_commit=commit)
     if components is not None:
         settings.update(torch=torch.__version__, gpu=torch.cuda.get_device_name(0))
-    (out / "settings.json").write_text(json.dumps(settings, indent=2))
-    (out / "cases.json").write_text(json.dumps(cases, indent=2))
-    print(f"Mode: {a.mode} | Images: {len(cases)} | Output: {out}", flush=True)
+    settings_path, cases_path = out / "settings.json", out / "cases.json"
+    sessions = []
+    if a.resume and settings_path.exists():
+        old = json.loads(settings_path.read_text())
+        fixed = ["mode", "source_run", "model", "checkpoint", "cfg", "tau", "seed",
+                 "weights_snapshot", "code_commit"]
+        changed = {k: (old.get(k), settings.get(k)) for k in fixed if old.get(k) != settings.get(k)}
+        if changed:
+            raise ValueError(f"Cannot resume: settings changed {changed}")
+        if not cases_path.exists() or json.loads(cases_path.read_text()) != cases:
+            raise ValueError("Cannot resume: cases differ from the interrupted run")
+        sessions = old.get("sessions") or [{"torch": old.get("torch"), "gpu": old.get("gpu")}]
+    # GPU and torch may differ between sessions; each image record names its session.
+    sessions.append({"torch": settings.get("torch"), "gpu": settings.get("gpu"),
+                     "started": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    settings["sessions"] = sessions
+    session = len(sessions) - 1
+    settings_path.write_text(json.dumps(settings, indent=2))
+    cases_path.write_text(json.dumps(cases, indent=2))
+    done = sum((out / f"{c['prompt_id']:05d}_{c['sample_id']:04d}.json").exists() for c in cases)
+    print(f"Mode: {a.mode} | Images: {len(cases)} | Already done: {done} | Session: {session} | Output: {out}",
+          flush=True)
 
     for case in cases:
         pid, sid = case["prompt_id"], case["sample_id"]
+        record_path = out / f"{pid:05d}_{sid:04d}.json"
+        if record_path.exists():
+            continue  # Finished in an earlier session; the record is written only after the image.
         source = originals[(pid, sid)]
         metadata = read_metadata(source.parent.parent)
         target = out / "after" / f"{pid:05d}"
         (target / "samples").mkdir(parents=True, exist_ok=True)
         output_image = target / "samples" / f"{sid:04d}.png"
         (target / "metadata.jsonl").write_text(json.dumps(metadata) + "\n")
+        if output_image.is_symlink() or output_image.exists():
+            output_image.unlink()  # Left by an interrupted session before its record was written.
         if case["decision"] != "edit":
             # No copied original: symlink ensures keep/review still get evaluated.
             output_image.symlink_to(source)
@@ -159,8 +184,8 @@ def main():
             seconds, action = time.perf_counter() - start, "edited"
             edited.save(output_image)
         record = dict(**case, action=action, source=str(source),
-                      prompt=metadata["prompt"], seconds=seconds)
-        (out / f"{pid:05d}_{sid:04d}.json").write_text(json.dumps(record, indent=2))
+                      prompt=metadata["prompt"], seconds=seconds, session=session)
+        record_path.write_text(json.dumps(record, indent=2))
         print(f"{pid}/{sid}: {action}, {seconds:.2f}s", flush=True)
     print(f"Complete. Evaluate: {out / 'after'}")
 

@@ -51,8 +51,20 @@ def make_instruction(d):
         "excess_count": "Remove {extras}, leaving exactly {count} {target}.",
         "color_binding": "Change the color of {target} to {color}.",
     }
-    return templates[kind].format(**d) + " Preserve all unrelated objects, their attributes, and the background."
-
+    values = dict(d)
+    if kind == "excess_count":
+        # Qwen returns extras as a list; never paste a Python list repr into the instruction.
+        from oracle_instructions import count_phrase
+        extras = d["extras"] if isinstance(d["extras"], list) else [d["extras"]]
+        extras = [str(e).strip() for e in extras if str(e).strip()]
+        if not extras:
+            raise ValueError("Missing edit fields")
+        values["extras"] = extras[0] if len(extras) == 1 else ", ".join(extras[:-1]) + " and " + extras[-1]
+        try:
+            values["count"], values["target"] = count_phrase(int(d["count"]), str(d["target"]).strip()).split(" ", 1)
+        except ValueError:
+            pass  # Non-integer count: keep Qwen's own wording.
+    return templates[kind].format(**values) + " Preserve all unrelated objects, their attributes, and the background."
 
 def collect(run, cases):
     selected = None if cases is None else {
