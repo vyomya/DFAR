@@ -18,6 +18,7 @@ from collections import Counter
 from pathlib import Path
 
 from critic_schema import RULES_V2, oracle_edits, render
+from image_controls import MODES, control_images
 from oracle_instructions import parse_reasons
 
 
@@ -103,6 +104,11 @@ def main():
     p.add_argument("--save-every", type=int, default=100, help="Optimizer steps between adapter saves")
     p.add_argument("--max-steps", type=int, default=0, help="Smoke test: stop after N optimizer steps")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--stop-at", type=int, default=0,
+                   help="Stop after N optimizer steps but keep the full-run LR schedule (unlike --max-steps)")
+    p.add_argument("--image-mode", choices=MODES, default="real",
+                   help="Control: train on real images, blank images (text-only critic), or shuffled images")
+    p.add_argument("--shuffle-seed", type=int, default=0)
     a = p.parse_args()
     if a.out.exists() and any(a.out.iterdir()):
         raise SystemExit(f"Choose a new output folder: {a.out}")
@@ -110,6 +116,11 @@ def main():
         raise SystemExit("--keep-repeat and --accum must be >= 1")
 
     examples, skipped = build_examples(a.train_results)
+    if a.image_mode != "real":
+        shown = control_images([ex["image"] for ex in examples], [ex["tag"] for ex in examples], a.image_mode,
+                               a.shuffle_seed, a.out / "control_images")
+        for ex, img in zip(examples, shown):
+            ex["source_image"], ex["image"] = ex["image"], img
     stats = summarize(examples, skipped)
     train = [ex for ex in examples
              for _ in range(a.keep_repeat if json.loads(ex["target"])["decision"] == "keep" else 1)]
@@ -161,7 +172,8 @@ def main():
     log = (a.out / "losses.jsonl").open("a")
     model.train()
     step, micro, running, start = 0, 0, 0.0, time.time()
-    while step < total_steps:
+    last = min(total_steps, a.stop_at) if a.stop_at else total_steps
+    while step < last:
         order = train[:]
         rng.shuffle(order)
         for ex in order:
@@ -183,9 +195,9 @@ def main():
             if step % 10 == 0:
                 print(f"step {step}/{total_steps} loss {running:.4f}", flush=True)
             running = 0.0
-            if step % a.save_every == 0 or step == total_steps:
+            if step % a.save_every == 0 or step == last:
                 model.save_pretrained(a.out / f"checkpoint_{step:05d}")
-            if step >= total_steps:
+            if step >= last:
                 break
     print(f"Done: adapters in {a.out}/checkpoint_*", flush=True)
 
